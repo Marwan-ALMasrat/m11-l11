@@ -1,0 +1,77 @@
+{
+    "title": "M11 API Observability",
+    "uid": "m11-api",
+    "schemaVersion": 36,
+    "version": 1,
+    "refresh": "10s",
+    "panels": [
+        {
+            "id": 1,
+            "title": "Request Rate (req/s)",
+            "type": "timeseries",
+            "gridPos": {
+                "x": 0,
+                "y": 0,
+                "w": 12,
+                "h": 8
+            },
+            "targets": [
+                {
+                    "expr": "sum(rate(requests_total[1m])) by (path)",
+                    "legendFormat": "{{path}}"
+                }
+            ]
+        },
+        {
+            "id": 2,
+            "title": "Error Rate (5xx / total)",
+            "type": "timeseries",
+            "gridPos": {
+                "x": 12,
+                "y": 0,
+                "w": 12,
+                "h": 8
+            },
+            "targets": [
+                {
+                    "expr": "sum(rate(requests_total{status=~\"5..\"}[1m])) by (path) / sum(rate(requests_total[1m])) by (path)",
+                    "legendFormat": "{{path}}"
+                }
+            ]
+        },
+        {
+            "id": 3,
+            "title": "p95 Latency (s)",
+            "type": "timeseries",
+            "gridPos": {
+                "x": 0,
+                "y": 8,
+                "w": 12,
+                "h": 8
+            },
+            "targets": [
+                {
+                    "expr": "histogram_quantile(0.95, sum(rate(request_latency_seconds_bucket[1m])) by (le, path))",
+                    "legendFormat": "p95 {{path}}"
+                }
+            ]
+        },
+        {
+            "id": 4,
+            "title": "In-Flight Requests",
+            "type": "stat",
+            "gridPos": {
+                "x": 12,
+                "y": 8,
+                "w": 12,
+                "h": 8
+            },
+            "targets": [
+                {
+                    "expr": "inflight_requests",
+                    "legendFormat": "in-flight"
+                }
+            ]
+        }
+    ]
+}

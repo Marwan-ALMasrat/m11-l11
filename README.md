@@ -99,6 +99,10 @@ middlewares + mount `/metrics` in `api/main.py`, and implement
 docker compose down -v
 ```
 
+## Observability
+
+The M11 backend exposes a `/metrics` endpoint (mounted via `prometheus_client.make_asgi_app()`) that serves three Prometheus metric families in the OpenMetrics text format. `requests_total` is a Counter with labels `{path, status}` that increments on every completed request, allowing per-endpoint request volume and error-rate calculations. `request_latency_seconds` is a Histogram with label `{path}` using the default Prometheus latency buckets (0.005 s to 10 s), from which p50/p95/p99 latency percentiles can be derived per endpoint. `inflight_requests` is a Gauge with no labels that increments on request entry and decrements on exit (via `try/finally`), reflecting the current concurrency level. To read the metrics, run `curl http://localhost:8000/metrics/` against the live stack — the trailing slash is required because Starlette issues a 307 redirect from `/metrics` to `/metrics/`.
+
 ## Submission
 
 Open a PR within your fork. The PR description must include:
