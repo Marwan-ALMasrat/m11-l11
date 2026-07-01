@@ -37,43 +37,143 @@ Methodology pointers:
   - See Common Pitfalls #1-#4 in the lab guide.
 """
 
-# TODO: import Counter, Histogram, Gauge from prometheus_client.
+import contextvars
+import json
+import logging
+import time
+import uuid
 
-# TODO: declare the three metric families at module scope.
-#
-#   requests_total           — Counter, labels (path, status)
-#   request_latency_seconds  — Histogram, label (path); use the default
-#                              Prometheus latency buckets.
-#   inflight_requests        — Gauge, no labels.
-#
-# Do not over-label — see the cardinality discussion in the M11 reading.
+from prometheus_client import Counter, Gauge, Histogram
+
+# ---------------------------------------------------------------------------
+# Module-level ContextVar for request-id propagation
+# ---------------------------------------------------------------------------
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_id", default=""
+)
+
+# ---------------------------------------------------------------------------
+# Three metric families at module scope
+# ---------------------------------------------------------------------------
+requests_total = Counter(
+    "requests_total",
+    "Total HTTP requests",
+    ["path", "status"],
+)
+
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"],
+)
+
+inflight_requests = Gauge(
+    "inflight_requests",
+    "In-flight requests",
+)
+
+# ---------------------------------------------------------------------------
+# Middlewares — pure ASGI classes (not BaseHTTPMiddleware)
+# ---------------------------------------------------------------------------
+
+class RequestIdMiddleware:
+    """Outermost middleware: generates a unique request-id per request."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        rid = uuid.uuid4().hex
+        token = request_id_var.set(rid)
+
+        async def send_with_header(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append(
+                    (b"x-request-id", rid.encode())
+                )
+                message = {**message, "headers": headers}
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_header)
+        finally:
+            request_id_var.reset(token)
 
 
-# TODO: implement RequestIdMiddleware (ASGI middleware class).
-#
-#   - __init__(self, app): store app.
-#   - __call__(self, scope, receive, send): generate a request id, store it
-#     somewhere the logging layer can read (a ContextVar is the standard
-#     pattern), and arrange for the outbound response to carry an
-#     `X-Request-ID` header.
-#
-#   The autograder asserts the response header is present and at least 8
-#   characters long.
+class StructuredLoggingMiddleware:
+    """Middle layer: emits one JSON log line per request."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = time.perf_counter()
+        status_code = 500
+        path = scope.get("path", "")
+
+        async def send_capturing_status(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_capturing_status)
+        finally:
+            latency_ms = round((time.perf_counter() - started) * 1000, 2)
+            log_line = json.dumps({
+                "ts": time.time(),
+                "level": "INFO",
+                "request_id": request_id_var.get(),
+                "path": path,
+                "status": status_code,
+                "latency_ms": latency_ms,
+            })
+            logging.getLogger("m11.api").info(log_line)
 
 
-# TODO: implement StructuredLoggingMiddleware (ASGI middleware class).
-#
-#   - On response, emit one JSON line containing the keys:
-#       request_id, path, status, latency_ms
-#     plus any other keys you find useful. The autograder asserts the four
-#     keys above are present and parseable as JSON.
+class MetricsMiddleware:
+    """Innermost middleware: records Prometheus metrics."""
 
+    def __init__(self, app):
+        self.app = app
 
-# TODO: implement MetricsMiddleware (ASGI middleware class).
-#
-#   - On request: increment inflight_requests.
-#   - Around the route handler: time the request.
-#   - On response: increment requests_total with the (path, status) label
-#     pair, observe the latency histogram, decrement inflight_requests.
-#
-#   Do not include high-cardinality labels (no user id, no query string).
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        is_metrics = path.rstrip("/") == "/metrics"
+
+        if not is_metrics:
+            inflight_requests.inc()
+
+        started = time.perf_counter()
+        status_code = 500
+
+        async def send_capturing_status(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_capturing_status)
+        finally:
+            if not is_metrics:
+                inflight_requests.dec()
+                elapsed = time.perf_counter() - started
+                requests_total.labels(
+                    path=path, status=str(status_code)
+                ).inc()
+                request_latency_seconds.labels(path=path).observe(elapsed)
